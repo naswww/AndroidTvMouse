@@ -117,7 +117,8 @@ final class AdbClient {
     String shell(String cmd, int timeoutMs, Sink sink) throws IOException {
         int lid = localId++;
         send(A_OPEN, lid, 0, ("shell:" + cmd + "\0").getBytes("UTF-8"));
-        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        // 长连接（sink 非空）不累积输出：守护进程会跑几小时，buf 会无限增长
+        ByteArrayOutputStream buf = sink == null ? new ByteArrayOutputStream() : null;
         sock.setSoTimeout(timeoutMs > 0 ? timeoutMs : 0);
         long deadline = timeoutMs > 0 ? System.currentTimeMillis() + timeoutMs : Long.MAX_VALUE;
         while (System.currentTimeMillis() < deadline) {
@@ -131,7 +132,7 @@ final class AdbClient {
             byte[] data = len > 0 ? body(len) : null;
             if (cmdId == A_WRTE) {
                 if (data != null) {
-                    buf.write(data);
+                    if (buf != null) buf.write(data);
                     if (sink != null) sink.onData(new String(data, "UTF-8"));
                 }
                 send(A_OKAY, lid, a0, null);
@@ -139,6 +140,6 @@ final class AdbClient {
                 if (a1 == lid) break;
             }
         }
-        return buf.toString("UTF-8");
+        return buf == null ? "" : buf.toString("UTF-8");
     }
 }

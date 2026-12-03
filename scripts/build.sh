@@ -71,6 +71,7 @@ package com.tv.remotemouse.v2;
 
 public final class BuildInfo {
     public static final String DATE = "$BUILD_DATE";
+    public static final boolean RELEASE = "${BUILD_FLAVOR:-self}".equals("release");
 
     private BuildInfo() {
     }

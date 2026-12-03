@@ -1,12 +1,17 @@
 package com.tv.remotemouse.v2;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -16,7 +21,11 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -32,6 +41,10 @@ public class MainActivity extends Activity {
     private Button btnTakeover;
     private Button btnRelease;
     private Button backBtn;
+    private CheckBox longJumpCheck;
+    private CheckBox fixedJumpCheck;
+    private Button pickAppBtn;
+    private static final String DEFAULT_JUMP_COMP = "com.tv.home.jump/.JumpActivity";
     private LinearLayout mapList;
     private LinearLayout paramList;
     private RemoteView remote;
@@ -39,9 +52,14 @@ public class MainActivity extends Activity {
     private int pollLeft = 0;
     private long lastVerify = 0;
     private SharedPreferences.OnSharedPreferenceChangeListener prefListener;
-    private boolean uiReady = false;
+    /** 静态：静默启动的 exitTask 属于旧实例，新实例进设置后要能让旧任务看到"已有界面" */
+    private static volatile boolean uiReady = false;
     /** recreate() 后的新实例也要跳过静默分支，直接显示设置界面 */
     private static volatile boolean skipSilentOnce = false;
+    /** 静默启动后延迟退出进程的任务；用户进设置时取消，避免刚打开就被杀 */
+    private Runnable exitTask = null;
+    private final android.os.Handler uiHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
 
     /** 返回键三档：值写进 cfg.back，显示用字符串资源 */
     private static final String[] BACK_MODES = {"right", "side", "back"};
@@ -62,69 +80,106 @@ public class MainActivity extends Activity {
     private final Map<String, TextView> rowVals = new LinkedHashMap<>();
     private final Map<String, TextView> paramVals = new LinkedHashMap<>();
 
+    /** 通知栏入口：显式打开设置界面（绕过静默模式） */
+    static final String EXTRA_OPEN_SETTINGS = "com.tv.remotemouse.OPEN_SETTINGS";
+    /** 逃生口：3 秒内连续启动两次，判定为用户主动想进设置 */
+    private static final long SILENT_ESCAPE_MS = 3000L;
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        // 自恢复开机自启：ROM/优化工具可能把 BootReceiver 置 disabled。
+        // 用户只要打开一次 App（或桌面自启服务起来），就把它改回 enabled。
+        try {
+            ComponentName boot = new ComponentName(this, BootReceiver.class);
+            if (getPackageManager().getComponentEnabledSetting(boot)
+                    != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                getPackageManager().setComponentEnabledSetting(boot,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                        PackageManager.DONT_KILL_APP);
+            }
+        } catch (Throwable ignored) { }
         boolean skip = skipSilentOnce;
         skipSilentOnce = false;
-        // 静默模式：冷启动先判定守护进程，再决定「直接接管」还是「显示设置界面」
-        if (!skip && b == null
-                && getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("silent", false)) {
-            // 检测期间不布置任何界面，窗口保持透明；用户看不到设置页
-            getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
-                    android.graphics.Color.TRANSPARENT));
-            Toast.makeText(this, R.string.silent_checking, Toast.LENGTH_SHORT).show();
-            checkSilentLaunch();
-            return;
+        SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
+        boolean openSettings = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
+
+        // 静默模式下不依赖开机时间：电视按电源键多为「待机唤醒」，elapsedRealtime 不重置，
+        // 开机窗口判断会失效。这里一律不弹界面，只幂等拉起守护进程保证切换键随时可用。
+        if (cfg.getBoolean("silent", false) && !skip && b == null && !openSettings) {
+            long now = System.currentTimeMillis();
+            long last = cfg.getLong("silent_last", 0L);
+            boolean escape = now - last < SILENT_ESCAPE_MS;   // 连点两次图标 = 主动进设置
+            SharedPreferences.Editor ed = cfg.edit();
+            if (escape) ed.remove("silent_last");
+            else ed.putLong("silent_last", now);
+            ed.apply();
+
+            if (!escape) {
+                getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
+                        android.graphics.Color.TRANSPARENT));
+                ensureDaemon();
+                if (!cfg.getBoolean("silent_toast_shown", false)) {
+                    cfg.edit().putBoolean("silent_toast_shown", true).apply();
+                    Toast.makeText(this, R.string.silent_running, Toast.LENGTH_SHORT).show();
+                }
+                finish();   // 不显示设置界面
+                // 守护进程已 daemon 化独立常驻，本进程随后退出，常驻内存只剩约 0.3MB。
+                // 延迟 4 秒等 daemon 逃逸完成；仅在确认启动成功时退出，失败则留进程便于排查。
+                // 用户在这 4 秒内连点图标进设置时，setupUi() 会取消这个退出任务。
+                exitTask = () -> {
+                    android.content.SharedPreferences p =
+                            getSharedPreferences(MouseService.PREF, MODE_PRIVATE);
+                    String st = p.getString("state", "");
+                    String dt = p.getString("detail", "");
+                    // 运行中（active/paused）或已在跑（idle+detail_running）都算成功
+                    boolean ok = "active".equals(st) || "paused".equals(st)
+                            || ("idle".equals(st) && "detail_running".equals(dt));
+                    if (ok && !uiReady && isFinishing()) {
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                    }
+                };
+                uiHandler.postDelayed(exitTask, 4000);
+                return;
+            }
         }
         setupUi();
     }
 
-    /** 静默模式分支：仅查询一次守护进程，结果决定后续动作 */
-    private void checkSilentLaunch() {
-        new Thread(() -> {
-            boolean running;
-            try {
-                AdbKey key = new AdbKey(this);
-                String[] a = MouseService.splitAddr(
-                        getSharedPreferences("cfg", MODE_PRIVATE).getString("addr", "127.0.0.1:5555"));
-                AdbClient c = new AdbClient(a[0], Integer.parseInt(a[1]), 2500);
-                try {
-                    c.handshake(key, 6000);
-                    String out = c.shell("pgrep -x tvmouse || true", 3000);
-                    running = out.trim().matches("\\d+");
-                } finally {
-                    c.close();
-                }
-            } catch (Throwable t) {
-                // adb 不可用/未授权：必须退回设置界面，否则用户无法操作
-                runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) setupUi(); });
-                return;
-            }
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
-                if (running) {
-                    cfg.edit().remove("silent_try").apply();   // 接管成功，清除失败标记
-                    setupUi();
-                } else if (cfg.getBoolean("silent_try", false)) {
-                    // 上次静默启动没能把守护进程拉起来（缺接收器等），显示界面避免反复静默失败
-                    setupUi();
-                } else {
-                    cfg.edit().putBoolean("silent_try", true).apply();
-                    Intent i = new Intent(this, MouseService.class);
-                    i.setAction(MouseService.ACTION_TAKEOVER);
-                    if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
-                    else startService(i);
-                    Toast.makeText(this, R.string.silent_autostart, Toast.LENGTH_SHORT).show();
-                    finish();   // 不显示设置界面
-                }
-            });
-        }, "silent-check").start();
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        // 静默模式下再次点图标会复用本实例（singleTop），onCreate 不再执行，
+        // 逃生口在这里兜底：界面还没建就直接建（= 用户想进设置）。
+        boolean openSettings = intent != null
+                && intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
+        if (openSettings || !uiReady) setupUi();
+    }
+
+    /** 静默启动时默认落在遥控模式：家人开机即可用原生遥控，按切换键进鼠标模式 */
+    static boolean startPaused(Context ctx) {
+        SharedPreferences cfg = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
+        return cfg.getBoolean("silent", false) && cfg.getBoolean("silent_remote", true);
+    }
+
+    /** 点图标=主动启用鼠标：强制重启为 ACTIVE，光标常驻。
+        开机路径不走这里（BootReceiver 单独处理，保持 PAUSED + 自检）。 */
+    private void ensureDaemon() {
+        Intent i = new Intent(this, MouseService.class);
+        i.setAction(MouseService.ACTION_TAKEOVER);
+        i.putExtra(MouseService.EXTRA_FORCE, true);   // 已常驻也重启，确保切到 ACTIVE
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+        else startService(i);
     }
 
     private void setupUi() {
         uiReady = true;
+        if (exitTask != null) {   // 用户已进设置，取消静默退出
+            uiHandler.removeCallbacks(exitTask);
+            exitTask = null;
+        }
         setContentView(R.layout.activity_main);
 
         status = findViewById(R.id.status);
@@ -132,12 +187,15 @@ public class MainActivity extends Activity {
         btnTakeover = findViewById(R.id.btnTakeover);
         btnRelease = findViewById(R.id.btnRelease);
         backBtn = findViewById(R.id.btnBack);
+        longJumpCheck = findViewById(R.id.chkLongJump);
+        fixedJumpCheck = findViewById(R.id.chkFixedJump);
+        pickAppBtn = findViewById(R.id.btnPickApp);
         mapList = findViewById(R.id.mapList);
         paramList = findViewById(R.id.paramList);
         remote = findViewById(R.id.remote);
 
         findViewById(R.id.btnTakeover).setOnClickListener(v -> {
-            start(MouseService.ACTION_TAKEOVER);
+            start(MouseService.ACTION_TAKEOVER, true);   // 用户主动启动：强制应用当前设置
             Toast.makeText(this, R.string.toast_starting, Toast.LENGTH_SHORT).show();
         });
         findViewById(R.id.btnRelease).setOnClickListener(v -> {
@@ -148,6 +206,17 @@ public class MainActivity extends Activity {
         findViewById(R.id.btnRestore).setOnClickListener(v -> restorePreset());
         findViewById(R.id.btnAbout).setOnClickListener(v -> showAbout());
         findViewById(R.id.btnLang).setOnClickListener(v -> cycleLang());
+        findViewById(R.id.btnQuit).setOnClickListener(v -> quitApp());
+
+        // 音量直达：罗技等键鼠一体接收器的鼠标设备支持音量键时勾选，
+        // 守护进程直接写回设备走系统原生音量，不再经 App AudioManager 转一圈。
+        // 默认关闭，兼容仅支持鼠标按钮的旧接收器。
+        final CheckBox volDirect = findViewById(R.id.chkVolDirect);
+        volDirect.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("vol_direct", false));
+        volDirect.setOnCheckedChangeListener((v, checked) ->
+                getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                        .putBoolean("vol_direct", checked).apply());
 
         // 静默模式开关：第一列底部
         final CheckBox silent = findViewById(R.id.chkSilent);
@@ -155,8 +224,39 @@ public class MainActivity extends Activity {
         silent.setOnCheckedChangeListener((v, checked) ->
                 getSharedPreferences("cfg", MODE_PRIVATE).edit()
                         .putBoolean("silent", checked)
-                        .remove("silent_try")
+                        .remove("silent_last")
+                        .remove("silent_toast_shown")
                         .apply());
+
+        // 开机默认遥控模式：默认勾选，改动在下一次守护进程启动时生效
+        final CheckBox silentRemote = findViewById(R.id.chkSilentRemote);
+        silentRemote.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("silent_remote", true));
+        silentRemote.setOnCheckedChangeListener((v, checked) ->
+                getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                        .putBoolean("silent_remote", checked).apply());
+
+        // 长按切换键：默认开；fixedjump 勾选时固定进「我的应用」，
+        // 取消勾选则显示「选择应用」入口，可指向任意桌面应用。
+        SharedPreferences cfg0 = getSharedPreferences("cfg", MODE_PRIVATE);
+        longJumpCheck.setChecked(cfg0.getBoolean("longjump", true));
+        longJumpCheck.setOnCheckedChangeListener((v, checked) ->
+                getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                        .putBoolean("longjump", checked).apply());
+        fixedJumpCheck.setChecked(cfg0.getBoolean("fixedjump", true));
+        fixedJumpCheck.setOnCheckedChangeListener((v, checked) -> {
+            SharedPreferences.Editor e = getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                    .putBoolean("fixedjump", checked);
+            if (checked) {
+                // 回到固定跳板：恢复默认组件与标签
+                e.putString("longjump.comp", DEFAULT_JUMP_COMP)
+                 .putString("longjump.label", getString(R.string.jump_target_default));
+            }
+            e.apply();
+            refresh();
+            if (liveRunning) start(MouseService.ACTION_RESTART);
+        });
+        pickAppBtn.setOnClickListener(v -> pickJumpApp());
 
         final EditText addr = findViewById(R.id.addr);
         addr.setText(getSharedPreferences("cfg", MODE_PRIVATE).getString("addr", "127.0.0.1:5555"));
@@ -262,6 +362,49 @@ public class MainActivity extends Activity {
         }, "verify").start();
     }
 
+    /** 发布版：列出本机带 LAUNCHER 的应用，选一个作为长按切换键的目标组件 */
+    private void pickJumpApp() {
+        PackageManager pm = getPackageManager();
+        Intent q = new Intent(Intent.ACTION_MAIN);
+        q.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> found = pm.queryIntentActivities(q, 0);
+        Collections.sort(found, (a, b) -> {
+            String la = a.loadLabel(pm).toString(), lb = b.loadLabel(pm).toString();
+            return la.compareToIgnoreCase(lb);
+        });
+        final List<String> comps = new ArrayList<>();
+        final List<String> labels = new ArrayList<>();
+        for (ResolveInfo ri : found) {
+            String comp = new ComponentName(ri.activityInfo.packageName,
+                    ri.activityInfo.name).flattenToShortString();
+            // native valid_component 只允许字母数字和 . / _ : $
+            if (!comp.matches("[A-Za-z0-9_.:/$]+")) continue;
+            comps.add(comp);
+            labels.add(ri.loadLabel(pm).toString());
+        }
+        if (comps.isEmpty()) {
+            Toast.makeText(this, R.string.long_jump_not_set, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CharSequence[] items = labels.toArray(new CharSequence[0]);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.long_jump_pick)
+                .setItems(items, (dialog, which) -> {
+                    String comp = comps.get(which);
+                    getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                            .putString("longjump.comp", comp)
+                            .putString("longjump.label", labels.get(which))
+                            .putBoolean("longjump", true).apply();
+                    Toast.makeText(this,
+                            getString(R.string.long_jump_picked, labels.get(which)),
+                            Toast.LENGTH_SHORT).show();
+                    refresh();
+                    if (liveRunning) start(MouseService.ACTION_RESTART);
+                })
+                .setNegativeButton(R.string.ok, null)
+                .show();
+    }
+
     // ---------- 映射行 ----------
 
     private void buildRows() {
@@ -279,20 +422,20 @@ public class MainActivity extends Activity {
             row.setClickable(true);
             row.setPadding(dp(12), 0, dp(12), 0);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
-            lp.bottomMargin = dp(4);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
+            lp.bottomMargin = dp(2);
             row.setLayoutParams(lp);
             row.setOnClickListener(v -> learn(action));
 
             TextView name = new TextView(this);
             name.setText(getString(e.getValue()));
             name.setTextColor(getResources().getColor(R.color.text_primary));
-            name.setTextSize(16);
+            name.setTextSize(13);
             name.setMaxLines(1);
             name.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView val = new TextView(this);
-            val.setTextSize(15);
+            val.setTextSize(13);
             val.setGravity(Gravity.END);
             val.setMaxLines(1);
 
@@ -318,14 +461,14 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
-        lp.bottomMargin = dp(4);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
+        lp.bottomMargin = dp(2);
         row.setLayoutParams(lp);
 
         TextView name = new TextView(this);
         name.setText(getString(labelRes));
         name.setTextColor(getResources().getColor(R.color.text_secondary));
-        name.setTextSize(14);
+        name.setTextSize(12);
         name.setMaxLines(1);
         name.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -335,11 +478,11 @@ public class MainActivity extends Activity {
         plus.setOnClickListener(v -> adjust(key, 1, min, max));
 
         TextView val = new TextView(this);
-        val.setTextSize(14);
+        val.setTextSize(12);
         val.setGravity(Gravity.CENTER);
         val.setTextColor(getResources().getColor(R.color.accent));
         val.setMaxLines(1);
-        val.setLayoutParams(new LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT));
+        val.setLayoutParams(new LinearLayout.LayoutParams(dp(60), ViewGroup.LayoutParams.MATCH_PARENT));
 
         row.addView(name);
         row.addView(minus);
@@ -352,15 +495,17 @@ public class MainActivity extends Activity {
     private Button miniBtn(String text) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(18);
+        b.setTextSize(15);
         b.setTextColor(getResources().getColor(R.color.text_primary));
         b.setBackgroundResource(R.drawable.btn_bg);
         b.setPadding(0, 0, 0, 0);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
         b.setStateListAnimator(null);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(32), dp(32));
-        lp.setMarginStart(dp(6));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        lp.setMarginStart(dp(4));
         b.setLayoutParams(lp);
         return b;
     }
@@ -412,12 +557,13 @@ public class MainActivity extends Activity {
         refresh();
         if (liveRunning) {
             start(MouseService.ACTION_RELEASE);
-            status.postDelayed(() -> start(MouseService.ACTION_TAKEOVER), 1500);
+            status.postDelayed(() -> start(MouseService.ACTION_TAKEOVER, true), 1500);
         }
     }
 
     /** 恢复海信红外遥控的已知良好配置 */
     private void restorePreset() {
+        // 当前设备（VIDAA Android 9）的实测配置记为默认，含长按跳板目标
         getSharedPreferences("cfg", MODE_PRIVATE).edit()
                 .putInt("map.left", 28)
                 .putInt("speed", 300)
@@ -427,6 +573,10 @@ public class MainActivity extends Activity {
                 .putInt("map.wheeldown", 467)   // 设置键
                 .putInt("map.home", 102)
                 .putInt("map.toggle", 687)
+                .putBoolean("longjump", true)
+                .putBoolean("fixedjump", true)
+                .putString("longjump.comp", DEFAULT_JUMP_COMP)
+                .putString("longjump.label", getString(R.string.jump_target_default))
                 .remove("map.middle")
                 .remove("map.right")
                 .remove("map.back")
@@ -436,7 +586,7 @@ public class MainActivity extends Activity {
         refresh();
         if (liveRunning) {
             start(MouseService.ACTION_RELEASE);
-            status.postDelayed(() -> start(MouseService.ACTION_TAKEOVER), 1500);
+            status.postDelayed(() -> start(MouseService.ACTION_TAKEOVER, true), 1500);
         }
     }
 
@@ -495,7 +645,7 @@ public class MainActivity extends Activity {
                     setStatus("learn_fail", "detail_learn_fail");
                 }
                 refresh();
-                start(MouseService.ACTION_TAKEOVER);
+                start(MouseService.ACTION_TAKEOVER, true);
             });
         }).start();
     }
@@ -503,13 +653,32 @@ public class MainActivity extends Activity {
     // ---------- 状态 ----------
 
     private void start(String action) {
+        start(action, false);
+    }
+
+    /** force=true：daemon 已在跑也强制重启（用户点「启动鼠标」/ 改完设置后应用） */
+    private void start(String action, boolean force) {
         Intent i = new Intent(this, MouseService.class);
         i.setAction(action);
+        if (force) i.putExtra(MouseService.EXTRA_FORCE, true);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
         else startService(i);
         pollLeft = 25;
         status.removeCallbacks(poll);
         status.post(poll);
+    }
+
+    /** 关闭：停守护进程 + 停服务 + 结束进程，清空全部后台驻留。
+        音量直达等选项需重新拉起守护进程才生效，关闭后下次启动即为新配置。 */
+    private void quitApp() {
+        Toast.makeText(this, R.string.toast_quit, Toast.LENGTH_SHORT).show();
+        start(MouseService.ACTION_RELEASE);   // 断开连接 + pkill 守护进程（异步线程）
+        // 等 RELEASE 线程停干净守护进程后再结束自身，避免残留
+        status.postDelayed(() -> {
+            try { stopService(new Intent(this, MouseService.class)); } catch (Throwable ignored) { }
+            finish();
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }, 2500);
     }
 
     private final Runnable poll = new Runnable() {
@@ -584,6 +753,29 @@ public class MainActivity extends Activity {
         btnRelease.setBackgroundResource(on ? R.drawable.btn_bg : R.drawable.btn_primary_bg);
         btnRelease.setTextColor(getResources().getColor(on ? R.color.text_primary : R.color.accent));
 
+        // 长按选项与版本号说明（用户要求注明「VIDAA 安卓 9 专用 + 版本号」）
+        SharedPreferences longCfg = getSharedPreferences("cfg", MODE_PRIVATE);
+        boolean longOn = longCfg.getBoolean("longjump", true);
+        boolean fixedOn = longCfg.getBoolean("fixedjump", true);
+        longJumpCheck.setChecked(longOn);
+        fixedJumpCheck.setChecked(fixedOn);
+        String appVer = "";
+        try {
+            appVer = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) { }
+        ((TextView) findViewById(R.id.longJumpHint)).setText(
+                getString(R.string.long_jump_hint, appVer));
+        // 固定跳板：隐藏选应用入口；取消勾选：显示入口，允许指向其它桌面应用
+        pickAppBtn.setVisibility(fixedOn ? View.GONE : View.VISIBLE);
+        if (!fixedOn) {
+            String label = longCfg.getString("longjump.label", "");
+            if (label.isEmpty()) label = getString(R.string.long_jump_not_set);
+            pickAppBtn.setText(getString(R.string.long_jump_current, label));
+            pickAppBtn.setEnabled(longOn);
+            pickAppBtn.setTextColor(getResources().getColor(
+                    longOn ? R.color.accent : R.color.text_muted));
+        }
+
         backBtn.setText(getString(R.string.back_prefix) + getString(BACK_LABELS[backIndex()]));
         ((Button) findViewById(R.id.btnLang)).setText(
                 getString(R.string.lang_prefix) + getString(LANG_LABELS[langIndex()]));
@@ -602,7 +794,6 @@ public class MainActivity extends Activity {
         if (sp2 != null) sp2.setText(cfg.getInt("start", 30) + " " + getString(R.string.unit_speed));
         TextView sp3 = paramVals.get("hide");
         if (sp3 != null) sp3.setText(cfg.getInt("hide", 15) + " " + getString(R.string.unit_sec));
-
         for (Map.Entry<String, Integer> e : ACTIONS.entrySet()) {
             TextView v = rowVals.get(e.getKey());
             if (v == null) continue;

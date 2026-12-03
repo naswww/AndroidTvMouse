@@ -35,7 +35,7 @@ All mappings can be rebound in the app.
 ## Install
 
 1. Enable "USB debugging / ADB debugging" on the TV (Hisense: Settings → About → tap Build Number repeatedly to unlock Developer options).
-2. Install `tvmouse-v2.1.24-release.apk`.
+2. Install `tvmouse-v2.1.54-release.apk`.
 3. Open the app → tap **Start Mouse**. On first connection the TV shows an "Allow USB debugging" prompt; check "Always allow".
 4. To stop: tap **Release Remote**, or press the toggle key to switch back to remote mode.
 
@@ -53,7 +53,7 @@ Requires JDK 17 and the Android SDK (build-tools 34 / platform 34), Windows + Gi
 
 ```bash
 bash scripts/setup-toolchain.sh
-bash scripts/build-release.sh 2.1.24 36 tvmouse-v2.1.24-release
+bash scripts/build-release.sh 2.1.54 71 tvmouse-v2.1.54-release
 ```
 
 The build script generates an adb key under `mousepad2/assets/` if missing (never committed), and runs a privacy check after building.
@@ -62,7 +62,7 @@ The build script generates an adb key under `mousepad2/assets/` if missing (neve
 
 ## Version
 
-- Current: **v2.1.24**
+- Current: **v2.1.54**
 - The release build uses a dedicated adb key; authorize it once on the TV at first install.
 
 ## Compatibility

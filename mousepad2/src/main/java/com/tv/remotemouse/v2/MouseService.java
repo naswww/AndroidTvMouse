@@ -3,9 +3,12 @@ package com.tv.remotemouse.v2;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
@@ -27,6 +30,12 @@ public class MouseService extends Service {
     static final String ACTION_TAKEOVER = "com.tv.remotemouse.TAKEOVER";
     static final String ACTION_RELEASE = "com.tv.remotemouse.RELEASE";
     static final String ACTION_RESTART = "com.tv.remotemouse.RESTART";
+    /** 静默启动：守护进程默认落在遥控模式（PAUSED），切换键仍可随时接管 */
+    static final String EXTRA_START_PAUSED = "com.tv.remotemouse.START_PAUSED";
+    /** 用户主动点「启动鼠标」：即使 daemon 已在跑也强制重启，让新设置生效 */
+    static final String EXTRA_FORCE = "com.tv.remotemouse.FORCE";
+    /** 光标自检秒数：开机时注入一小段位移让光标闪现，模式仍保持遥控 */
+    static final String EXTRA_AUTOTEST = "com.tv.remotemouse.AUTOTEST";
     static final String CH_ID = "mouse";
     static final String PREF = "status";
 
@@ -43,22 +52,49 @@ public class MouseService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        // 自恢复开机自启：优化工具/ROM 会把 BootReceiver 置 disabled，
+        // 冷启动后 daemon 不拉起、光标消失。App 自身有权改回 enabled。
+        try {
+            ComponentName boot = new ComponentName(this, BootReceiver.class);
+            if (getPackageManager().getComponentEnabledSetting(boot)
+                    != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                getPackageManager().setComponentEnabledSetting(boot,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                        PackageManager.DONT_KILL_APP);
+            }
+        } catch (Throwable ignored) { }
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             NotificationChannel ch = new NotificationChannel(CH_ID, getString(R.string.app_name), NotificationManager.IMPORTANCE_MIN);
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
         }
-        startForeground(1, buildNotification(getString(R.string.app_name)));
+        startForeground(1, buildNotification("idle"));
     }
 
-    private Notification buildNotification(String text) {
+    private Notification buildNotification(String state) {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CH_ID)
                 : new Notification.Builder(this);
+        // 常驻通知即设置入口：静默模式下点这里能显式打开设置页
+        Intent i = new Intent(this, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent pi = PendingIntent.getActivity(this, 1, i, flags);
+        String label;
+        switch (state) {
+            case "active": label = getString(R.string.state_mouse); break;
+            case "paused": label = getString(R.string.state_remote); break;
+            case "waiting": label = getString(R.string.state_waiting); break;
+            case "fail": label = getString(R.string.state_fail); break;
+            default: label = getString(R.string.state_remote);
+        }
         return b.setContentTitle(getString(R.string.app_name))
-                .setContentText(text)
+                .setContentText(label + " \u00b7 " + getString(R.string.notify_open_settings))
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setContentIntent(pi)
                 .setOngoing(true)
                 .build();
     }
@@ -80,7 +116,22 @@ public class MouseService extends Service {
             return START_NOT_STICKY;
         }
 
-        if (ACTION_RESTART.equals(action)) quiet = true;   // 调参数触发的重启，不显示中间状态
+        // 开机广播与桌面自启动会各发一次 TAKEOVER。守护进程已 daemon 化常驻时
+        // 直接跳过（daemon 不依赖本服务的连接），否则 pkill 会重置切换键状态。
+        // pgrep 要走 adb，放到 worker 线程里判断，避免阻塞主线程。
+
+        // 静默启动可要求守护进程以遥控模式起步；调参数重启时保持当前模式
+        boolean paused = intent != null && intent.getBooleanExtra(EXTRA_START_PAUSED, false);
+        if (ACTION_RESTART.equals(action)) {
+            quiet = true;   // 调参数触发的重启，不显示中间状态
+            paused = "paused".equals(getSharedPreferences(PREF, MODE_PRIVATE)
+                    .getString("state", ""));
+        }
+        final boolean startPaused = paused;
+        final int autotest = intent == null ? 0 : intent.getIntExtra(EXTRA_AUTOTEST, 0);
+        // ACTION_RESTART（调参数）与用户点「启动鼠标」（EXTRA_FORCE）都强制重启
+        final boolean force = ACTION_RESTART.equals(action)
+                || (intent != null && intent.getBooleanExtra(EXTRA_FORCE, false));
 
         // 断开旧连接、等旧线程退出都放到后台线程，避免阻塞主线程导致 ANR
         final AdbClient oldLive = live;
@@ -90,10 +141,13 @@ public class MouseService extends Service {
             if (prev != null && prev != Thread.currentThread()) {
                 try { prev.join(1500); } catch (InterruptedException ignored) { }
             }
-            takeover();
+            takeover(startPaused, force, autotest);
+            // daemon 已独立常驻，服务不再需要存活：停掉自身，进程可被系统回收，
+            // 常驻内存只剩 tvmouse 的约 0.3MB。
+            stopSelf();
         }, "adb-worker");
         worker.start();
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     /** 连接 adbd；开机时 adbd 可能还没就绪，重试约 2 分钟。 */
@@ -131,7 +185,7 @@ public class MouseService extends Service {
         throw last == null ? new Exception("无法连接 adbd") : last;
     }
 
-    private void takeover() {
+    private void takeover(final boolean startPaused, final boolean force, final int autotest) {
         AdbClient c = null;
         volHintShown = false;   // 每次启动鼠标后，第一次按音量键都提示一次
         try {
@@ -151,11 +205,24 @@ public class MouseService extends Service {
             } else {
                 c.shell("rm -f /data/local/tmp/tvmouse.map", 5000);
             }
+            // daemon 已在跑且非强制：说明是重复的 TAKEOVER（开机广播 + 桌面自启各一次），
+            // 直接返回，不重启进程、不重置切换键状态。
+            // force（用户点启动鼠标 / 调参数）时跳过此判断，强制重启让新设置生效。
+            if (!force) {
+                String running = c.shell("pgrep -x tvmouse | head -1", 6000).trim();
+                if (!running.isEmpty()) {
+                    Log.i(TAG, "daemon already alive, skip: pid=" + running);
+                    setStatus("idle", "detail_running");
+                    return;
+                }
+            }
+
             // 清掉可能残留的旧实例
-            c.shell("pkill -f /data/local/tmp/tvmouse; pkill -f tvmouse.sh; true", 8000);
+            c.shell("pkill -x tvmouse; pkill -x tvmouse.sh; true", 8000);
 
             live = c;
-            setStatus("active", "detail_running");
+            setStatus(startPaused ? "paused" : "active",
+                    startPaused ? "detail_paused" : "detail_running");
 
             boolean grab = true;   // 始终独占，用切换键在"鼠标/遥控"之间切换
             String back = getSharedPreferences("cfg", MODE_PRIVATE).getString("back", "right");
@@ -164,6 +231,11 @@ public class MouseService extends Service {
             int speed = cfg.getInt("speed", 300);
             int start = cfg.getInt("start", 30);
             int hide = cfg.getInt("hide", 15);
+            boolean volDirect = cfg.getBoolean("vol_direct", false);
+            boolean longJump = cfg.getBoolean("longjump", true);
+            String jumpComp = cfg.getString("longjump.comp",
+                    "com.tv.home.jump/.JumpActivity");
+            if (!longJump || !jumpComp.matches("[A-Za-z0-9_.:/$]+")) jumpComp = "";
             // 不使用 -p 回放模式：暂停态直接放开独占，遥控恢复原生。
             // 切换键在「遥控→鼠标」时可能让电视弹一次 U 模式提示，可忽略；
             // 换来的是两个方向都能可靠切换。
@@ -173,11 +245,30 @@ public class MouseService extends Service {
             String cmd = "/data/local/tmp/tvmouse -s " + speed + " -i " + start + " -h " + hide + " -b " + back
                     + " -W " + sw + " -H " + sh
                     + (toggle > 0 ? " -t " + toggle : "")
-                    + (grab ? " -g" : "");
-            // 前台挂着跑，连接不断，守护进程就不断
-            c.shell(cmd, 0, this::onDaemonData);
-
-            setStatus("idle", "detail_exited");
+                    + (grab ? " -g" : "")
+                    + (startPaused ? " -P" : "")
+                    + (volDirect ? " -V" : "")
+                    + (jumpComp.isEmpty() ? "" : " -j " + jumpComp)
+                    + (autotest > 0 ? " -A " + autotest : "")
+                    /* v2.1.52：移除另任务加的 -w 待机唤醒自动跳板。
+                       该逻辑靠 USB 重枚举触发，无法区分真唤醒与偶发重枚举，
+                       且会带起跳板清理链；长按切换键已是用户可控的进入方式。 */
+                    + " -d";
+            // -d：守护进程二次 fork 脱离 shell 会话独立常驻（约 0.3MB），
+            // 本命令立即返回，App 无需保持连接——启动完即可退出进程。
+            c.shell(cmd, 8000);
+            // 等 daemon 完成 setsid 逃逸（native 侧父进程会多活 400ms）
+            try { Thread.sleep(900); } catch (InterruptedException ignored) { }
+            // 确认真的起来了（daemon 化后 pgrep 能看到）
+            String alive = c.shell("pgrep -x tvmouse | head -1", 6000).trim();
+            if (alive.isEmpty()) {
+                setStatus("fail", "detail_exited");
+                Log.e(TAG, "daemon did not survive after -d");
+            } else {
+                setStatus(startPaused ? "paused" : "active",
+                        startPaused ? "detail_paused" : "detail_running");
+                Log.i(TAG, "daemon detached, pid=" + alive);
+            }
         } catch (Throwable t) {
             setStatus("fail", "detail_exited");
             Log.e(TAG, "takeover failed", t);
@@ -203,7 +294,7 @@ public class MouseService extends Service {
             AdbClient k = new AdbClient(a[0], Integer.parseInt(a[1]), 3000);
             try {
                 k.handshake(key, 15000);
-                k.shell("pkill -f /data/local/tmp/tvmouse; pkill -f tvmouse.sh; true", 8000);
+                k.shell("pkill -x tvmouse; pkill -x tvmouse.sh; true", 8000);
             } finally {
                 k.close();
             }

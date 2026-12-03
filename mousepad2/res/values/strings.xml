@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">遥控鼠标</string>
+    <string name="app_name_self">遥控鼠标(自用)</string>
     <string name="app_title">遥控鼠标</string>
     <string name="not_set">未设置</string>
 
@@ -26,6 +27,10 @@
     <string name="detail_exited">守护进程已退出，请重新点「启动鼠标」</string>
     <string name="detail_no_mouse">未找到鼠标设备，请检查接收器 / USB 口</string>
     <string name="vol_hint">接收器不支持音量键，已改用软件音量；电视音量约 1 秒后同步</string>
+    <string name="vol_direct">音量直达</string>
+    <string name="vol_direct_hint">鼠标接收器支持音量事件时勾选音量直达。重启软件生效。</string>
+    <string name="btn_quit">关闭</string>
+    <string name="toast_quit">正在退出，守护进程已停止</string>
     <string name="key_unsupported">接收器不支持该按键，无法映射遥控功能</string>
     <string name="key_fallback">接收器不支持该按键，已用系统按键模拟</string>
     <string name="mode_mouse">已切换到鼠标模式</string>
@@ -42,9 +47,12 @@
     <string name="toast_released">已释放</string>
 
     <string name="silent_mode">静默模式</string>
-    <string name="silent_hint">勾选后打开应用：鼠标未运行则直接启动、不显示本页；已在后台运行才显示设置</string>
+    <string name="silent_hint">勾选静默后启动不开页面。勾选默认遥控后需按切换按钮启动鼠标模式。</string>
+    <string name="silent_remote">默认遥控模式</string>
     <string name="silent_checking">静默模式：检测中…</string>
     <string name="silent_autostart">静默模式：已直接启动鼠标</string>
+    <string name="silent_running">TVMouse 已后台运行（约 0.3MB）· 连点两次图标进设置</string>
+    <string name="notify_open_settings">点击打开设置</string>
 
     <string name="section_params">参数</string>
     <string name="param_speed">最高速度</string>
@@ -94,6 +102,15 @@
 
     <string name="btn_restore">恢复默认预设</string>
     <string name="toast_restored">已恢复默认预设</string>
+
+    <string name="long_jump_check">长按切换键启动应用</string>
+    <string name="fixed_jump_check">固定进入「我的应用」（取消可自选应用）</string>
+    <string name="long_jump_hint">为海信电视 Android 9 VIDAA 系统专用 · %1$s · 长按 1 秒生效</string>
+    <string name="long_jump_pick">选择长按目标应用</string>
+    <string name="long_jump_current">当前目标：%1$s</string>
+    <string name="long_jump_not_set">未设置</string>
+    <string name="long_jump_picked">已设置长按目标：%1$s</string>
+    <string name="jump_target_default">我的应用跳板</string>
 
     <string name="btn_about">关于</string>
     <string name="about_title">关于</string>

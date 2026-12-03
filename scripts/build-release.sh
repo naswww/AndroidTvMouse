@@ -54,7 +54,7 @@ if [ -n "$PRIVACY_NAME_RE" ] && grep -qiE "$PRIVACY_NAME_RE" "$REL_ASSETS/adbkey
 fi
 
 echo "[release] 开始构建"
-ASSETS_DIR="$REL_ASSETS" bash "$ROOT/scripts/build.sh" mousepad2 "$VERNAME" "$VERCODE" "$OUTNAME"
+BUILD_FLAVOR=release ASSETS_DIR="$REL_ASSETS" bash "$ROOT/scripts/build.sh" mousepad2 "$VERNAME" "$VERCODE" "$OUTNAME"
 
 APK="$ROOT/build/$OUTNAME.apk"
 echo "[release] 隐私校验：$APK"
